@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:auto_route/auto_route.dart';
@@ -15,6 +16,7 @@ import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_details.wi
 import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_stack.provider.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_stack.widget.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/cast_zoom_sync.widget.dart';
+import 'package:immich_mobile/presentation/widgets/asset_viewer/hdr_overlay.widget.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/ocr_overlay.widget.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/video_viewer.widget.dart';
 import 'package:immich_mobile/presentation/widgets/images/image_provider.dart';
@@ -501,6 +503,19 @@ class _AssetPageState extends ConsumerState<AssetPage> {
                     remoteThumbnailSize: thumbnailSize,
                   ),
                 ),
+                if (Platform.isAndroid &&
+                    isCurrent &&
+                    displayAsset.isImage &&
+                    !displayAsset.isAnimatedImage &&
+                    !isPlayingMotionVideo &&
+                    displayAsset.localId != null)
+                  Positioned.fill(
+                    child: HdrOverlay(
+                      localId: displayAsset.localId!,
+                      controller: () => _viewController,
+                      viewportSize: Size(viewportWidth, viewportHeight),
+                    ),
+                  ),
                 if (isCasting &&
                     isCurrent &&
                     displayAsset is RemoteAsset &&
