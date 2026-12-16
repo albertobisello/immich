@@ -29,6 +29,7 @@ import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
 import 'package:immich_mobile/providers/view_intent/view_intent_file_path.provider.dart';
 import 'package:immich_mobile/widgets/common/immich_loading_indicator.dart';
+import 'package:immich_mobile/utils/image_url_builder.dart';
 import 'package:immich_mobile/widgets/photo_view/photo_view.dart';
 
 enum _DragIntent { none, scroll, dismiss }
@@ -434,6 +435,11 @@ class _AssetPageState extends ConsumerState<AssetPage> {
     );
   }
 
+  static const _gainMapExtensions = {'jpg', 'jpeg', 'heic', 'heif', 'avif'};
+
+  bool _mayHaveGainMap(BaseAsset asset) =>
+      asset is RemoteAsset && _gainMapExtensions.contains(asset.name.split('.').last.toLowerCase());
+
   @override
   Widget build(BuildContext context) {
     final (currentAsset, thumbnailSize) = ref.watch(
@@ -508,10 +514,11 @@ class _AssetPageState extends ConsumerState<AssetPage> {
                     displayAsset.isImage &&
                     !displayAsset.isAnimatedImage &&
                     !isPlayingMotionVideo &&
-                    displayAsset.localId != null)
+                    (displayAsset.localId != null || _mayHaveGainMap(displayAsset)))
                   Positioned.fill(
                     child: HdrOverlay(
-                      localId: displayAsset.localId!,
+                      localId: displayAsset.localId,
+                      originalUrl: displayAsset is RemoteAsset ? getOriginalUrlForRemoteId(displayAsset.id) : null,
                       controller: () => _viewController,
                       viewportSize: Size(viewportWidth, viewportHeight),
                     ),
