@@ -28,7 +28,7 @@ class HdrOverlay extends StatefulWidget {
     required this.viewportSize,
   }) : assert(localId != null || originalUrl != null);
 
-  String get key => localId ?? originalUrl!;
+  String get sourceKey => localId ?? originalUrl!;
 
   static const _channel = MethodChannel('immich/hdr_image');
   static const _viewType = 'immich/hdr_image_view';
@@ -53,8 +53,8 @@ class _HdrOverlayState extends State<HdrOverlay> {
   @override
   void didUpdateWidget(HdrOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.key != widget.key) {
-      _release(oldWidget.key);
+    if (oldWidget.sourceKey != widget.sourceKey) {
+      _release(oldWidget.sourceKey);
       _detach();
       _viewId = null;
       setState(() => _isHdr = false);
@@ -65,7 +65,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
   @override
   void dispose() {
     _detach();
-    _release(widget.key);
+    _release(widget.sourceKey);
     super.dispose();
   }
 
@@ -73,11 +73,11 @@ class _HdrOverlayState extends State<HdrOverlay> {
     if (!Platform.isAndroid) {
       return;
     }
-    final key = widget.key;
+    final key = widget.sourceKey;
     final isHdr = await HdrOverlay._channel
         .invokeMethod<bool>('prepare', {'localId': widget.localId, 'url': widget.originalUrl})
         .catchError((_) => false);
-    if (mounted && isHdr == true && key == widget.key) {
+    if (mounted && isHdr == true && key == widget.sourceKey) {
       setState(() => _isHdr = true);
     }
   }
@@ -154,7 +154,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
     // map. Texture-based platform views would go through Flutter's SDR renderer again.
     return IgnorePointer(
       child: PlatformViewLink(
-        key: ValueKey(widget.key),
+        key: ValueKey(widget.sourceKey),
         viewType: HdrOverlay._viewType,
         surfaceFactory: (context, controller) => AndroidViewSurface(
           controller: controller as AndroidViewController,
@@ -166,7 +166,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
             id: params.id,
             viewType: HdrOverlay._viewType,
             layoutDirection: TextDirection.ltr,
-            creationParams: {'key': widget.key},
+            creationParams: {'key': widget.sourceKey},
             creationParamsCodec: const StandardMessageCodec(),
             onFocus: () => params.onFocusChanged(true),
           );
