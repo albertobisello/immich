@@ -8,7 +8,10 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore.Images
@@ -16,6 +19,8 @@ import android.util.Log
 import android.view.View
 import android.widget.ImageView
 import androidx.annotation.RequiresApi
+import app.alextran.immich.NativeBuffer
+import app.alextran.immich.images.ImageFetcherManager
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -90,14 +95,17 @@ class HdrImagePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
       "isSupported" -> result.success(isSupported())
       "prepare" -> {
         val localId = call.argument<String>("localId")
-        if (localId == null || !isSupported()) {
+        val url = call.argument<String>("url")
+        if ((localId == null && url == null) || !isSupported() ||
+          Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
           result.success(false)
           return
         }
-        prepare(localId, result)
+        prepare(localId, url, result)
       }
       "release" -> {
-        call.argument<String>("localId")?.let { synchronized(bitmaps) { bitmaps.remove(it) } }
+        call.argument<String>("key")?.let { synchronized(bitmaps) { bitmaps.remove(it) } }
         result.success(null)
       }
       "setTransform" -> {
@@ -116,38 +124,83 @@ class HdrImagePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
   private fun isSupported() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
     activity?.display?.isHdrSdrRatioAvailable == true
 
-  /** Decodes the photo off the main thread; answers true only when it carries a gain map. */
-  private fun prepare(localId: String, result: MethodChannel.Result) {
+  /**
+   * Decodes the photo off the main thread; answers true only when it carries a gain map. A local
+   * photo is read from MediaStore; a remote-only one is downloaded in full from [url] (the server's
+   * original), because the server's previews have no gain map.
+   */
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private fun prepare(localId: String?, url: String?, result: MethodChannel.Result) {
     val ctx = context ?: return result.success(false)
+    val key = localId ?: url!!
     synchronized(bitmaps) {
-      if (bitmaps.containsKey(localId)) {
+      if (bitmaps.containsKey(key)) {
         return result.success(true)
       }
     }
-    decoder.execute {
-      val hdr = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) decode(ctx, localId) else null
-      } catch (e: Throwable) {
-        Log.w(TAG, "HDR decode failed for $localId", e)
-        null
+    if (localId != null) {
+      decoder.execute {
+        val uri = ContentUris.withAppendedId(Images.Media.EXTERNAL_CONTENT_URI, localId.toLong())
+        finish(key, result) { decode(ImageDecoder.createSource(ctx.contentResolver, uri), key) }
       }
-      if (hdr != null) {
-        synchronized(bitmaps) {
-          bitmaps[localId] = hdr
-          // keep at most the current photo and its neighbours
-          while (bitmaps.size > 3) {
-            bitmaps.remove(bitmaps.keys.first())
+      return
+    }
+    if (!isOnWifi(ctx)) {
+      return result.success(false)
+    }
+    ImageFetcherManager.initialize(ctx)
+    ImageFetcherManager.fetch(
+      url!!,
+      CancellationSignal(),
+      onSuccess = { buffer, _ ->
+        decoder.execute {
+          try {
+            finish(key, result) {
+              decode(ImageDecoder.createSource(NativeBuffer.wrap(buffer.pointer, buffer.offset)), key)
+            }
+          } finally {
+            buffer.free()
           }
         }
-      }
-      main.post { result.success(hdr != null) }
+      },
+      onFailure = { e ->
+        Log.w(TAG, "HDR original download failed", e)
+        main.post { result.success(false) }
+      },
+    )
+  }
+
+  /** Originals are big, so remote photos only go HDR on Wi-Fi (or a VPN running over it). */
+  private fun isOnWifi(ctx: Context): Boolean {
+    val manager = ctx.getSystemService(ConnectivityManager::class.java) ?: return false
+    val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+      (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+  }
+
+  private fun finish(key: String, result: MethodChannel.Result, decode: () -> Bitmap?) {
+    val hdr = try {
+      decode()
+    } catch (e: Throwable) {
+      Log.w(TAG, "HDR decode failed", e)
+      null
     }
+    if (hdr != null) {
+      synchronized(bitmaps) {
+        bitmaps[key] = hdr
+        // keep at most the current photo and its neighbours
+        while (bitmaps.size > 3) {
+          bitmaps.remove(bitmaps.keys.first())
+        }
+      }
+    }
+    main.post { result.success(hdr != null) }
   }
 
   @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-  private fun decode(ctx: Context, localId: String): Bitmap? {
-    val uri = ContentUris.withAppendedId(Images.Media.EXTERNAL_CONTENT_URI, localId.toLong())
-    val source = ImageDecoder.createSource(ctx.contentResolver, uri)
+  private fun decode(source: ImageDecoder.Source, key: String): Bitmap? {
     var mimeType: String? = null
     val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
       mimeType = info.mimeType
@@ -162,7 +215,7 @@ class HdrImagePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
       decoder.allocator = ImageDecoder.ALLOCATOR_HARDWARE
     }
     if (!bitmap.hasGainmap()) {
-      Log.d(TAG, "$localId ($mimeType) has no gain map, staying in SDR")
+      Log.d(TAG, "$key ($mimeType) has no gain map, staying in SDR")
       bitmap.recycle()
       return null
     }
@@ -182,8 +235,8 @@ class HdrImagePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
 
   private inner class Factory : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
-      val localId = (args as? Map<*, *>)?.get("localId") as? String
-      val bitmap = localId?.let { synchronized(bitmaps) { bitmaps[it] } }
+      val key = (args as? Map<*, *>)?.get("key") as? String
+      val bitmap = key?.let { synchronized(bitmaps) { bitmaps[it] } }
       return HdrImageView(context, viewId, bitmap).also {
         views[viewId] = it
         updateColorMode()

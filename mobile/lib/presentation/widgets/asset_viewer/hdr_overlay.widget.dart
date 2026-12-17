@@ -11,14 +11,24 @@ import 'package:immich_mobile/widgets/photo_view/photo_view.dart';
 /// Shows an Ultra HDR photo (with a gain map) in real HDR on Android 14+.
 ///
 /// Flutter renders SDR only, so a native Android image view is stacked over the Flutter photo and
-/// kept aligned with the PhotoView zoom and pan. Renders nothing for SDR photos, remote-only
-/// photos (the server strips gain maps from its previews) or devices without an HDR screen.
+/// kept aligned with the PhotoView zoom and pan. Local photos are read from the phone; remote-only
+/// photos are downloaded from [originalUrl], because the server's previews have no gain map.
+/// Renders nothing for SDR photos or devices without an HDR screen.
 class HdrOverlay extends StatefulWidget {
-  final String localId;
+  final String? localId;
+  final String? originalUrl;
   final ValueGetter<PhotoViewControllerBase?> controller;
   final Size viewportSize;
 
-  const HdrOverlay({super.key, required this.localId, required this.controller, required this.viewportSize});
+  const HdrOverlay({
+    super.key,
+    this.localId,
+    this.originalUrl,
+    required this.controller,
+    required this.viewportSize,
+  }) : assert(localId != null || originalUrl != null);
+
+  String get sourceKey => localId ?? originalUrl!;
 
   static const _channel = MethodChannel('immich/hdr_image');
   static const _viewType = 'immich/hdr_image_view';
@@ -43,8 +53,8 @@ class _HdrOverlayState extends State<HdrOverlay> {
   @override
   void didUpdateWidget(HdrOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.localId != widget.localId) {
-      _release(oldWidget.localId);
+    if (oldWidget.sourceKey != widget.sourceKey) {
+      _release(oldWidget.sourceKey);
       _detach();
       _viewId = null;
       setState(() => _isHdr = false);
@@ -55,7 +65,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
   @override
   void dispose() {
     _detach();
-    _release(widget.localId);
+    _release(widget.sourceKey);
     super.dispose();
   }
 
@@ -63,17 +73,17 @@ class _HdrOverlayState extends State<HdrOverlay> {
     if (!Platform.isAndroid) {
       return;
     }
-    final localId = widget.localId;
+    final key = widget.sourceKey;
     final isHdr = await HdrOverlay._channel
-        .invokeMethod<bool>('prepare', {'localId': localId})
+        .invokeMethod<bool>('prepare', {'localId': widget.localId, 'url': widget.originalUrl})
         .catchError((_) => false);
-    if (mounted && isHdr == true && localId == widget.localId) {
+    if (mounted && isHdr == true && key == widget.sourceKey) {
       setState(() => _isHdr = true);
     }
   }
 
-  void _release(String localId) {
-    unawaited(HdrOverlay._channel.invokeMethod('release', {'localId': localId}).catchError((_) => null));
+  void _release(String key) {
+    unawaited(HdrOverlay._channel.invokeMethod('release', {'key': key}).catchError((_) => null));
   }
 
   void _detach() {
@@ -144,7 +154,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
     // map. Texture-based platform views would go through Flutter's SDR renderer again.
     return IgnorePointer(
       child: PlatformViewLink(
-        key: ValueKey(widget.localId),
+        key: ValueKey(widget.sourceKey),
         viewType: HdrOverlay._viewType,
         surfaceFactory: (context, controller) => AndroidViewSurface(
           controller: controller as AndroidViewController,
@@ -156,7 +166,7 @@ class _HdrOverlayState extends State<HdrOverlay> {
             id: params.id,
             viewType: HdrOverlay._viewType,
             layoutDirection: TextDirection.ltr,
-            creationParams: {'localId': widget.localId},
+            creationParams: {'key': widget.sourceKey},
             creationParamsCodec: const StandardMessageCodec(),
             onFocus: () => params.onFocusChanged(true),
           );
