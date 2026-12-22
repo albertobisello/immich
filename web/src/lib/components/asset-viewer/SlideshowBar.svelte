@@ -30,8 +30,15 @@
     onSetToFullScreen = () => {},
   }: Props = $props();
 
-  const { restartProgress, stopProgress, slideshowDelay, showProgressBar, slideshowNavigation, slideshowState } =
-    slideshowStore;
+  const {
+    restartProgress,
+    stopProgress,
+    slideshowDelay,
+    showProgressBar,
+    slideshowNavigation,
+    slideshowState,
+    slideshowAutoplay,
+  } = slideshowStore;
 
   let progressBarStatus: ProgressBarStatus | undefined = $state();
   let progressBar = $state<ReturnType<typeof ProgressBar>>();
@@ -39,6 +46,7 @@
   let timer: NodeJS.Timeout;
   let isOverControls = $state(false);
   const isVideoSlide = $derived(assetType === AssetTypeEnum.Video);
+  const showPlayPause = $derived(!isVideoSlide && $slideshowAutoplay);
 
   let unsubscribeRestart: () => void;
   let unsubscribeStop: () => void;
@@ -73,7 +81,7 @@
     hideControlsAfterDelay();
     unsubscribeRestart = restartProgress.subscribe((value) => {
       if (value) {
-        progressBar?.restart();
+        void progressBar?.restart();
       }
     });
 
@@ -82,7 +90,7 @@
         return;
       }
 
-      progressBar?.restart();
+      void progressBar?.restart();
       stopControlsHideTimer();
     });
   });
@@ -142,13 +150,13 @@
     true,
   );
 
-  const togglePause = () => {
+  const togglePause = async () => {
     if (progressBarStatus === ProgressBarStatus.Paused) {
       $slideshowState = SlideshowState.PlaySlideshow;
-      progressBar?.play();
+      await progressBar?.play();
     } else {
       $slideshowState = SlideshowState.PauseSlideshow;
-      progressBar?.pause();
+      await progressBar?.pause();
     }
   };
 
@@ -160,7 +168,7 @@
     ];
 
     // For videos, allow the native HTML5 element to handle space for play/pause
-    if (!isVideoSlide) {
+    if (showPlayPause) {
       bindings.push({
         shortcut: { key: ' ' },
         onShortcut: togglePause,
@@ -194,7 +202,7 @@
       aria-label={$t('exit_slideshow')}
     />
 
-    {#if !isVideoSlide}
+    {#if showPlayPause}
       <IconButton
         variant="ghost"
         shape="round"

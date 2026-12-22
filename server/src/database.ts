@@ -1,4 +1,4 @@
-import { Selectable, ShallowDehydrateObject } from 'kysely';
+import { ControlledTransaction, Kysely, Selectable, ShallowDehydrateObject } from 'kysely';
 import { MapAsset } from 'src/dtos/asset-response.dto.js';
 import { PersonUserRole } from 'src/dtos/person.dto.js';
 import {
@@ -14,11 +14,32 @@ import {
   UserAvatarColor,
   UserStatus,
 } from 'src/enum.js';
+import { DB } from 'src/schema/index.js';
 import { AlbumTable } from 'src/schema/tables/album.table.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
 import { AssetTable } from 'src/schema/tables/asset.table.js';
 import { PluginTable } from 'src/schema/tables/plugin.table.js';
 import type { UserMetadataItem } from 'src/types.js';
+
+export class TransactionHandle {
+  constructor(private trx: ControlledTransaction<DB>) {}
+
+  commit() {
+    return this.trx.commit().execute();
+  }
+
+  rollback() {
+    return this.trx.rollback().execute();
+  }
+
+  unwrap(): Kysely<DB> {
+    return this.trx;
+  }
+
+  [Symbol.asyncDispose]() {
+    return this.trx.isCommitted || this.trx.isRolledBack ? Promise.resolve() : this.rollback();
+  }
+}
 
 export type AuthUser = {
   id: string;
@@ -210,6 +231,7 @@ export type Album = Selectable<AlbumTable> & {
 export type AuthSession = {
   id: string;
   hasElevatedPermission: boolean;
+  explicit: boolean;
 };
 
 export type Partner = {
@@ -250,7 +272,10 @@ export type Session = {
   isPendingSyncReset: boolean;
 };
 
-export type Exif = Omit<Selectable<AssetExifTable>, 'updatedAt' | 'updateId' | 'lockedProperties'>;
+export type Exif = Omit<
+  Selectable<AssetExifTable>,
+  'updatedAt' | 'updateId' | 'lockedProperties' | 'profileDescription' | 'colorspace' | 'bitsPerSample'
+>;
 
 export type Person = {
   createdAt: Date;
@@ -568,9 +593,7 @@ export const columns = {
   exif: [
     'asset_exif.assetId',
     'asset_exif.autoStackId',
-    'asset_exif.bitsPerSample',
     'asset_exif.city',
-    'asset_exif.colorspace',
     'asset_exif.country',
     'asset_exif.dateTimeOriginal',
     'asset_exif.description',
@@ -590,7 +613,6 @@ export const columns = {
     'asset_exif.model',
     'asset_exif.modifyDate',
     'asset_exif.orientation',
-    'asset_exif.profileDescription',
     'asset_exif.projectionType',
     'asset_exif.rating',
     'asset_exif.state',

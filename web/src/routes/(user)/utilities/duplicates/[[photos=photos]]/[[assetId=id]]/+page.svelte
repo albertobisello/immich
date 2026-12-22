@@ -3,6 +3,7 @@
   import { assetViewerManager } from '#lib/managers/asset-viewer-manager.svelte.ts';
   import { languageManager } from '#lib/managers/language-manager.svelte.ts';
   import ShortcutsModal from '#lib/modals/ShortcutsModal.svelte';
+  import { updateAssetsMutation } from '#lib/queries/asset.query.ts';
   import { createPreloadedQuery, executeMutation } from '#lib/queries/client.ts';
   import { getUserConfigQuery } from '#lib/queries/config-user.query.ts';
   import {
@@ -15,7 +16,7 @@
   import { Route } from '#lib/route.ts';
   import { locale } from '#lib/stores/preferences.store.ts';
   import { handleError } from '#lib/utils/handle-error.ts';
-  import { updateAssets, type AssetResponseDto } from '@immich/sdk';
+  import type { AssetResponseDto } from '@immich/sdk';
   import { Button, HStack, IconButton, Text, modalManager, shortcuts, toastManager } from '@immich/ui';
   import {
     mdiCheckOutline,
@@ -81,6 +82,8 @@
     })(),
   );
 
+  const navigateToDuplicatesIndex = async () => goto(getIndexLink(duplicatesIndex));
+
   let hasDuplicates = $derived(duplicates.length > 0);
   const withConfirmation = async (callback: () => Promise<void>, prompt?: string, confirmText?: string) => {
     if (prompt && confirmText) {
@@ -123,7 +126,7 @@
               }
 
               deletedNotification(trashIds.length);
-              void navigateToIndex(duplicatesIndex);
+              void navigateToDuplicatesIndex();
             },
           },
         );
@@ -140,11 +143,17 @@
     });
   };
 
-  const handleStacked = async (duplicateId: string, assetIds: string[]) => {
-    await updateAssets({ assetBulkUpdateDto: { ids: assetIds, duplicateId: null } });
-    removeDuplicateGroups([duplicateId]);
-    await navigateToIndex(duplicatesIndex);
-  };
+  const handleStacked = (duplicateId: string, assetIds: string[]) =>
+    executeMutation(
+      () => updateAssetsMutation({ error: { toast: 'errors.unable_to_resolve_duplicate' } }),
+      [{ assetBulkUpdateDto: { ids: assetIds, duplicateId: null } }],
+      {
+        onSuccess: () => {
+          removeDuplicateGroups([duplicateId]);
+          void navigateToDuplicatesIndex();
+        },
+      },
+    );
 
   const handleDeduplicateAll = async () => {
     // Use server-provided suggestedKeepAssetIds from each group
@@ -202,13 +211,12 @@
     );
   };
 
-  const handleFirst = () => navigateToIndex(0);
-  const handlePrevious = () => navigateToIndex(Math.max(duplicatesIndex - 1, 0));
-  const handleNext = async () => navigateToIndex(Math.min(duplicatesIndex + 1, duplicates.length - 1));
-  const handleLast = () => navigateToIndex(duplicates.length - 1);
+  const getIndexLink = (index: number) => Route.duplicatesUtility({ index: correctDuplicatesIndex(index) });
 
-  const navigateToIndex = async (index: number) =>
-    goto(Route.duplicatesUtility({ index: correctDuplicatesIndex(index) }));
+  let firstHref = $derived(getIndexLink(0));
+  let previousHref = $derived(getIndexLink(Math.max(duplicatesIndex - 1, 0)));
+  let nextHref = $derived(getIndexLink(Math.min(duplicatesIndex + 1, duplicates.length - 1)));
+  let lastHref = $derived(getIndexLink(duplicates.length - 1));
 </script>
 
 <svelte:window
@@ -216,8 +224,8 @@
     assetViewerManager.isViewing
       ? []
       : [
-          { shortcut: { key: 'ArrowLeft' }, onShortcut: handlePrevious },
-          { shortcut: { key: 'ArrowRight' }, onShortcut: handleNext },
+          { shortcut: { key: 'ArrowLeft' }, onShortcut: () => goto(previousHref) },
+          { shortcut: { key: 'ArrowRight' }, onShortcut: () => goto(nextHref) },
         ],
   )}
 />
@@ -280,7 +288,7 @@
                 size="small"
                 leadingIcon={languageManager.rtl ? mdiPageLast : mdiPageFirst}
                 class="flex place-items-center gap-2 rounded-s-full px-2 sm:px-4"
-                onclick={handleFirst}
+                href={firstHref}
                 disabled={duplicatesIndex === 0}
               >
                 {$t('first')}
@@ -289,7 +297,7 @@
                 size="small"
                 leadingIcon={languageManager.rtl ? mdiChevronRight : mdiChevronLeft}
                 class="flex place-items-center gap-2 rounded-e-full px-2 sm:px-4"
-                onclick={handlePrevious}
+                href={previousHref}
                 disabled={duplicatesIndex === 0}
               >
                 {$t('previous')}
@@ -303,7 +311,7 @@
                 size="small"
                 trailingIcon={languageManager.rtl ? mdiChevronLeft : mdiChevronRight}
                 class="flex place-items-center gap-2 rounded-s-full px-2 sm:px-4"
-                onclick={handleNext}
+                href={nextHref}
                 disabled={duplicatesIndex === duplicates.length - 1}
               >
                 {$t('next')}
@@ -312,7 +320,7 @@
                 size="small"
                 trailingIcon={languageManager.rtl ? mdiPageFirst : mdiPageLast}
                 class="flex place-items-center gap-2 rounded-e-full px-2 sm:px-4"
-                onclick={handleLast}
+                href={lastHref}
                 disabled={duplicatesIndex === duplicates.length - 1}
               >
                 {$t('last')}
