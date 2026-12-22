@@ -1,4 +1,7 @@
 import { OrchestrationApiModule, controllers as futoBackupsControllers } from '@futo-org/backups-orchestrator-api';
+import { PostgresEventBus } from '@futo-org/backups-orchestrator-api/postgres';
+import { registerSchemas } from '@immich/nestjs-standard-schema';
+import { createPostgres } from '@immich/sql-tools';
 import { BullModule } from '@nestjs/bullmq';
 import { Inject, Module, OnModuleDestroy, OnModuleInit, applyDecorators, forwardRef } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
@@ -10,7 +13,7 @@ import { OpenTelemetryModule } from 'nestjs-otel';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { commandsAndQuestions } from 'src/commands/index.js';
-import { IWorker } from 'src/constants.js';
+import { IWorker, serverVersion } from 'src/constants.js';
 import { controllers } from 'src/controllers/index.js';
 import { ImmichEnvironment, ImmichWorker } from 'src/enum.js';
 import { MaintenanceAuthGuard } from 'src/maintenance/maintenance-auth.guard.js';
@@ -44,7 +47,6 @@ import { QueueService } from 'src/services/queue.service.js';
 import { getKyselyConfig } from 'src/utils/database.js';
 import { configureUserAgent } from 'src/utils/fetch.js';
 import { detectMediaLocation, getBackupsStatePath } from 'src/utils/storage.js';
-import { registerSchemas } from 'src/zod.js';
 
 const common = [...repositories, ...services, GlobalExceptionFilter];
 
@@ -63,6 +65,10 @@ const { bull, cls, database, environment, otel, storage } = configRepository.get
 const isFutoBackupsDevelopmentMode = environment !== ImmichEnvironment.Production;
 const futoBackupsStatePath = getBackupsStatePath(storage.mediaLocation);
 const futoBackupsCachePath = join(detectMediaLocation(storage.mediaLocation, existsSync), 'restic-cache');
+const futoBackupsHost = { app: 'immich', version: serverVersion.toString() };
+export const futoBackupsEvents = new PostgresEventBus(
+  createPostgres({ connection: database.config, maxConnections: 2 }),
+);
 
 for (const controller of futoBackupsControllers) {
   applyDecorators(Authenticated({ admin: true }), ApiExcludeController())(controller);
@@ -100,7 +106,7 @@ export class BaseModule implements OnModuleInit, OnModuleDestroy {
       this.authService.authenticate({
         headers: client.request.headers,
         queryParams: {},
-        metadata: { adminRoute: false, sharedLinkRoute: false, uri: '/api/socket.io' },
+        metadata: { adminRoute: false, sharedLinkRoute: false, uri: '/api/socket.io', method: client.request.method },
       }),
     );
 
@@ -128,12 +134,19 @@ export class BaseModule implements OnModuleInit, OnModuleDestroy {
         cachePath: futoBackupsCachePath,
         requireWsAuth: true,
         requireLock: true,
+        onInternalEvent: (event) => void futoBackupsEvents.publish(event),
         developmentMode: isFutoBackupsDevelopmentMode,
+        host: futoBackupsHost,
         authenticate: (client) =>
           authService.authenticate({
             headers: client.request.headers,
             queryParams: {},
-            metadata: { adminRoute: true, sharedLinkRoute: false, uri: '/api/futo-backups/socket.io' },
+            metadata: {
+              adminRoute: true,
+              sharedLinkRoute: false,
+              uri: '/api/futo-backups/socket.io',
+              method: client.request.method,
+            },
           }),
       }),
     }),
@@ -162,8 +175,9 @@ export class ApiModule extends BaseModule {
         requireWsAuth: true,
         requireLock: true,
         developmentMode: isFutoBackupsDevelopmentMode,
+        host: futoBackupsHost,
         authenticate: async (client) => {
-          await maintenanceWorkerService.authenticate(client.request.headers);
+          await maintenanceWorkerService.authenticate(client.request.headers, client.request.method);
           return { user: { isAdmin: true } };
         },
       }),
@@ -179,6 +193,7 @@ export class ApiModule extends BaseModule {
     UserRepository,
     SystemMetadataRepository,
     AppRepository,
+    EventRepository,
     MaintenanceHealthRepository,
     MaintenanceWebsocketRepository,
     DatabaseBackupService,
@@ -197,12 +212,14 @@ export class MaintenanceModule {
   constructor(
     @Inject(IWorker) private worker: ImmichWorker,
     logger: LoggingRepository,
+    private eventRepository: EventRepository,
     private maintenanceWorkerService: MaintenanceWorkerService,
   ) {
     logger.setAppName(this.worker);
   }
 
   async onModuleInit() {
+    this.eventRepository.setup({ services: [MaintenanceWorkerService] });
     await this.maintenanceWorkerService.init();
   }
 }

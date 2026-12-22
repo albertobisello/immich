@@ -1,5 +1,6 @@
 import { eventManager } from '#lib/managers/event-manager.svelte.ts';
 import { getTimelineMonthByDate } from '#lib/managers/timeline-manager/internal/search-support.svelte.ts';
+import { websocketEvents } from '#lib/stores/websocket.ts';
 import { fromISODateTimeUTCToObject, fromTimelinePlainDateTime } from '#lib/utils/timeline-util.ts';
 import { factory } from '#test/unit/factories.ts';
 import { test } from '#test/unit/fixtures.ts';
@@ -211,6 +212,50 @@ describe('TimelineManager', () => {
 
       await timelineManager.loadTimelineMonth({ year: 2024, month: 1 });
       expect(month!.getAssets().length).toEqual(3);
+    });
+  });
+
+  describe('concurrent timelines', () => {
+    const [first, second] = ['2024-01-05T00:00:00.000Z', '2024-01-06T00:00:00.000Z'].map((date) =>
+      factory.timelineAsset({ isFavorite: true, fileCreatedAt: fromISODateTimeUTCToObject(date) }),
+    );
+
+    beforeEach<Context>(({ api }) => {
+      api.on({
+        getTimeBuckets: ({ params = {} }) => ({
+          json: params.isFavorite
+            ? [{ count: 1, timeBucket: '2024-01-01T00:00:00.000Z' }]
+            : [
+                { count: 1, timeBucket: '2024-02-01T00:00:00.000Z' },
+                { count: 2, timeBucket: '2024-01-01T00:00:00.000Z' },
+              ],
+        }),
+        getTimeBucket: ({ params }) => ({
+          json: params.isFavorite ? toResponseDto(first) : toResponseDto(first, second),
+        }),
+      });
+    });
+
+    test('loads months for each timeline options', async () => {
+      const [all, favorites] = [new TimelineManager(), new TimelineManager()];
+
+      await Promise.all([all.updateOptions({}), favorites.updateOptions({ isFavorite: true })]);
+
+      expect(all.months).toHaveLength(2);
+      expect(favorites.months).toHaveLength(1);
+    });
+
+    test('loads month assets for each timeline options', async () => {
+      const [all, favorites] = [new TimelineManager(), new TimelineManager()];
+      await Promise.all([all.updateOptions({}), favorites.updateOptions({ isFavorite: true })]);
+
+      await Promise.all([
+        all.loadTimelineMonth({ year: 2024, month: 1 }),
+        favorites.loadTimelineMonth({ year: 2024, month: 1 }),
+      ]);
+
+      expect(getTimelineMonthByDate(all, { year: 2024, month: 1 })?.getAssets()).toHaveLength(2);
+      expect(getTimelineMonthByDate(favorites, { year: 2024, month: 1 })?.getAssets()).toHaveLength(1);
     });
   });
 
@@ -482,6 +527,30 @@ describe('TimelineManager', () => {
     });
   });
 
+  describe('destroy', () => {
+    test('does not subscribe to live events when destroyed while the timeline is still loading', async ({ api }) => {
+      const requested = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<{ json: TimeBucketsResponseDto[] }>();
+      api.on({
+        getTimeBuckets: () => {
+          requested.resolve();
+          return response.promise;
+        },
+      });
+      const subscribe = vi.spyOn(websocketEvents, 'on');
+      const sut = new TimelineManager();
+      const loading = sut.updateOptions({});
+      await requested.promise;
+
+      sut.destroy();
+
+      response.resolve({ json: [] });
+      await loading;
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(sut.isInitialized).toBe(false);
+    });
+  });
+
   describe('AssetUpdate events', () => {
     let timelineManager: TimelineManager;
 
@@ -600,6 +669,34 @@ describe('TimelineManager', () => {
 
       expect(timelineManager.assetCount).toEqual(1);
       expect(timelineManager.months[0].getFirstAsset().isFavorite).toEqual(true);
+    });
+
+    test('keeps months in place while the timeline is hidden', async ({ api }) => {
+      api.on({
+        getTimeBuckets: () => ({
+          json: [
+            { count: 1, timeBucket: '2024-03-01' },
+            { count: 100, timeBucket: '2024-02-01' },
+            { count: 3, timeBucket: '2024-01-01' },
+          ],
+        }),
+        getTimeBucket: () => new Promise(() => {}),
+      });
+      await timelineManager.updateOptions({ visibility: AssetVisibility.Timeline });
+      const asset = deriveLocalDateTimeFromFileCreatedAt(
+        factory.timelineAsset({
+          visibility: AssetVisibility.Timeline,
+          fileCreatedAt: fromISODateTimeUTCToObject('2024-02-15T12:00:00.000Z'),
+        }),
+      );
+
+      timelineManager.viewportHeight = 0;
+      timelineManager.viewportWidth = 0;
+      timelineManager.upsertAssetsFromLiveEvent([asset]);
+      timelineManager.viewportHeight = 1000;
+      timelineManager.viewportWidth = 1588;
+
+      expect(timelineManager.months.map(({ top }) => top)).toEqual([0, 283, 4091]);
     });
   });
 

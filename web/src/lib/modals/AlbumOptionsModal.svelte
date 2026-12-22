@@ -2,8 +2,8 @@
   import HeaderActionButton from '#lib/components/HeaderActionButton.svelte';
   import AlbumSharedLink from '#lib/components/album-page/AlbumSharedLink.svelte';
   import UserAvatar from '#lib/components/shared-components/UserAvatar.svelte';
-  import { getAlbumQuery, updateAlbumInfoMutation } from '#lib/queries/album.query.ts';
-  import { executeMutation, queryClient } from '#lib/queries/client.ts';
+  import { getAlbumContributionsQuery, getAlbumQuery, updateAlbumInfoMutation } from '#lib/queries/album.query.ts';
+  import { createQuery, executeMutation } from '#lib/queries/client.ts';
   import { getAllSharedLinksQuery } from '#lib/queries/shared-link.query.ts';
   import {
     getAlbumActions,
@@ -18,8 +18,8 @@
     type UserResponseDto,
   } from '@immich/sdk';
   import { Field, HStack, Modal, ModalBody, Select, Stack, Switch, Text, type SelectOption } from '@immich/ui';
-  import { createQuery } from '@tanstack/svelte-query';
   import { t } from 'svelte-i18n';
+  import { SvelteMap } from 'svelte/reactivity';
 
   type Props = {
     album: AlbumResponseDto;
@@ -29,11 +29,19 @@
 
   let { album: initialAlbum, readOnly = false, onClose }: Props = $props();
 
-  const query = createQuery(
-    () => getAlbumQuery(initialAlbum.id),
-    () => queryClient,
-  );
+  const query = createQuery(() => getAlbumQuery(initialAlbum.id));
   const album = $derived(query.data ?? initialAlbum);
+  const contributionsQuery = createQuery(() => ({
+    ...getAlbumContributionsQuery(initialAlbum.id),
+    enabled: album.shared,
+  }));
+  const contributions = $derived(
+    Object.fromEntries(contributionsQuery.data?.map(({ userId, assetCount }) => [userId, assetCount]) ?? []),
+  );
+
+  // TODO: migrate the pending values to optimistic query updates
+  const pendingRoles = new SvelteMap<string, AlbumUserRole>();
+  let pendingSettings = $state<UpdateAlbumDto>({});
 
   const handleRoleSelect = async (user: UserResponseDto, role: AlbumUserRole | 'none') => {
     if (role === 'none') {
@@ -41,18 +49,30 @@
       return;
     }
 
-    await handleUpdateUserAlbumRole({ albumId: album.id, userId: user.id, role });
+    pendingRoles.set(user.id, role);
+    try {
+      await handleUpdateUserAlbumRole({ albumId: album.id, userId: user.id, role });
+    } finally {
+      if (pendingRoles.get(user.id) === role) {
+        pendingRoles.delete(user.id);
+      }
+    }
   };
 
   const { AddUsers, CreateSharedLink } = $derived(getAlbumActions($t, album));
 
-  const updateAlbum = (updateAlbumDto: UpdateAlbumDto) =>
-    executeMutation(updateAlbumInfoMutation, [{ id: album.id, updateAlbumDto }]);
+  const updateAlbum = async (updateAlbumDto: UpdateAlbumDto) => {
+    pendingSettings = { ...pendingSettings, ...updateAlbumDto };
+    try {
+      await executeMutation(updateAlbumInfoMutation, [{ id: album.id, updateAlbumDto }]);
+    } finally {
+      pendingSettings = Object.fromEntries(
+        Object.entries(pendingSettings).filter(([key, value]) => updateAlbumDto[key as keyof UpdateAlbumDto] !== value),
+      );
+    }
+  };
 
-  const sharedLinksQuery = createQuery(
-    () => getAllSharedLinksQuery({ albumId: album.id }),
-    () => queryClient,
-  );
+  const sharedLinksQuery = createQuery(() => getAllSharedLinksQuery({ albumId: album.id }));
   const sharedLinks = $derived(sharedLinksQuery.data ?? []);
 </script>
 
@@ -65,19 +85,20 @@
           {#if album.order}
             <Field label={$t('display_order')} disabled={readOnly}>
               <Select
-                value={album.order}
+                bind:value={() => pendingSettings.order ?? album.order, (order) => updateAlbum({ order })}
                 options={[
                   { label: $t('newest_first'), value: AssetOrder.Desc },
                   { label: $t('oldest_first'), value: AssetOrder.Asc },
                 ]}
-                onChange={(value) => updateAlbum({ order: value })}
               />
             </Field>
           {/if}
           <Field label={$t('comments_and_likes')} description={$t('let_others_respond')} disabled={readOnly}>
             <Switch
-              checked={album.isActivityEnabled}
-              onCheckedChange={(checked) => updateAlbum({ isActivityEnabled: checked })}
+              bind:checked={
+                () => pendingSettings.isActivityEnabled ?? album.isActivityEnabled,
+                (isActivityEnabled) => updateAlbum({ isActivityEnabled })
+              }
             />
           </Field>
         </div>
@@ -97,18 +118,24 @@
                 <div>
                   <UserAvatar {user} size="md" />
                 </div>
-                <Text size="small">{user.name}</Text>
+                <div>
+                  <Text size="small">{user.name}</Text>
+                  {#if contributions[user.id] !== undefined}
+                    <Text size="tiny" color="muted">
+                      {$t('items_count', { values: { count: contributions[user.id] } })}
+                    </Text>
+                  {/if}
+                </div>
               </div>
               <Field class="w-32" disabled={readOnly || role === AlbumUserRole.Owner}>
                 <Select
-                  value={role}
+                  bind:value={() => pendingRoles.get(user.id) ?? role, (value) => handleRoleSelect(user, value)}
                   options={[
                     { label: $t('role_editor'), value: AlbumUserRole.Editor },
                     { label: $t('role_viewer'), value: AlbumUserRole.Viewer },
                     { label: $t('owner'), value: AlbumUserRole.Owner, disabled: true },
                     { label: $t('remove_user'), value: 'none' },
                   ] as SelectOption<AlbumUserRole | 'none'>[]}
-                  onChange={(value) => handleRoleSelect(user, value)}
                 />
               </Field>
             </div>

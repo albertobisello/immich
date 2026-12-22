@@ -12,6 +12,7 @@ import {
   SharedLinkType,
   UserAvatarColor,
   UserStatus,
+  WorkflowResult,
   WorkflowTrigger,
   WorkflowType,
   type ActivityResponseDto,
@@ -41,6 +42,7 @@ import {
   type UserLicense,
   type UserPreferencesResponseDto,
   type UserResponseDto,
+  type WorkflowLogEntryDto,
   type WorkflowResponseDto,
 } from '@immich/sdk';
 import { DateTime } from 'luxon';
@@ -59,6 +61,14 @@ const preferences = (overrides: Partial<UserPreferencesResponseDto> = {}): UserP
   cast: { gCastEnabled: false },
   download: { archiveSize: 4_294_967_296, includeEmbeddedVideos: false },
   emailNotifications: { albumInvite: true, albumUpdate: true, enabled: true },
+  appriseNotifications: {
+    albumInvite: true,
+    albumUpdate: true,
+    enabled: false,
+    urls: [],
+    useServerConfig: false,
+    tag: '',
+  },
   folders: { enabled: false, sidebarWeb: false },
   memories: { enabled: true, duration: 5, sidebarWeb: false },
   people: { enabled: true, sidebarWeb: false, updateStrategy: PersonUpdateStrategy.Everyone },
@@ -94,6 +104,7 @@ const memories = (assets: AssetResponseDto[], years: MemoryYearSpec[], seed = 42
 };
 
 export const validThumbhash = '1QcSHQRnh493V4dIh4eXh1h4kJUI';
+export const editedThumbhash = '3OcRJYB4d3h/iIeHeEh3eIhw+j3A';
 
 const asset = (overrides: Partial<AssetResponseDto> = {}): AssetResponseDto => {
   const index = assetIndex++;
@@ -215,6 +226,7 @@ const album = ({
     updatedAt: createdAt,
     hasSharedLink: false,
     isActivityEnabled: true,
+    isPinned: false,
     shared: members.length > 1,
     order: AssetOrder.Desc,
     ...overrides,
@@ -273,6 +285,9 @@ const person = (overrides: Partial<PersonResponseDto> = {}): PersonResponseDto =
     ...overrides,
   };
 };
+
+const personAsset = (person: PersonResponseDto, overrides: Partial<AssetResponseDto> = {}) =>
+  asset({ people: [person], ...overrides });
 
 const ocr = (overrides: Partial<AssetOcrResponseDto> & Pick<AssetOcrResponseDto, 'assetId'>): AssetOcrResponseDto => ({
   id: crypto.randomUUID(),
@@ -371,6 +386,13 @@ const workflow = (overrides: Partial<WorkflowResponseDto> = {}): WorkflowRespons
     ...overrides,
   };
 };
+
+const workflowLog = (overrides: Partial<WorkflowLogEntryDto> = {}): WorkflowLogEntryDto => ({
+  id: crypto.randomUUID(),
+  at: new Date().toISOString(),
+  result: WorkflowResult.Completed,
+  ...overrides,
+});
 
 const pluginMethod = (overrides: Partial<PluginMethodResponseDto> = {}): PluginMethodResponseDto => {
   const key = overrides.key ?? `plugin#method-${pluginMethodIndex++}`;
@@ -692,11 +714,13 @@ export const factory = {
   albumUsers,
   memory,
   person,
+  personAsset,
   stack,
   ocr,
   tag,
   sharedLink,
   workflow,
+  workflowLog,
   face,
   library,
   apiKey,
