@@ -204,7 +204,7 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
       return;
     }
 
-    if (asset is RemoteAsset) {
+    if (ref.read(castProvider.notifier).canCast(asset)) {
       context.scaffoldMessenger.hideCurrentSnackBar();
       ref.read(castProvider.notifier).loadMedia(asset, false);
       return;

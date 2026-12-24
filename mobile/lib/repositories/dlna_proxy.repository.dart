@@ -24,11 +24,12 @@ class _ProxyEntry {
   /// Completes once it's known whether [cache] will be used, so the first request waits for it
   Future<void>? cacheReady;
   final Uint8List? bytes;
+  final File? localFile;
   final String mimeType;
   final String dlnaFeatures;
   final bool isVideo;
 
-  _ProxyEntry(this.upstream, this.mimeType, this.dlnaFeatures, this.isVideo, {this.bytes});
+  _ProxyEntry(this.upstream, this.mimeType, this.dlnaFeatures, this.isVideo, {this.bytes, this.localFile});
 }
 
 /// A tiny HTTP server on the phone that relays media from the Immich server to a DLNA TV.
@@ -130,6 +131,18 @@ class DlnaProxyRepository {
     required String rendererHost,
   }) {
     return _register(_ProxyEntry(null, mimeType, dlnaFeatures, false, bytes: bytes), rendererHost);
+  }
+
+  /// Serves a file stored on the phone (e.g. a photo or video not deleted after backup),
+  /// so the TV doesn't need the server at all
+  Future<String> publishFile({
+    required File file,
+    required String mimeType,
+    required String dlnaFeatures,
+    required bool isVideo,
+    required String rendererHost,
+  }) {
+    return _register(_ProxyEntry(null, mimeType, dlnaFeatures, isVideo, localFile: file), rendererHost);
   }
 
   /// Downloads [url] fully, following redirects
@@ -242,6 +255,30 @@ class DlnaProxyRepository {
         return;
       }
 
+      final localFile = entry.localFile;
+      if (localFile != null) {
+        final total = await localFile.length();
+        final range = request.headers.value(HttpHeaders.rangeHeader);
+        final parsed = _parseRange(range, total);
+        if (parsed == null) {
+          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$total');
+          await response.close();
+          return;
+        }
+        await _serveFile(
+          request,
+          entry,
+          localFile,
+          total,
+          (_) async => total,
+          parsed.start,
+          parsed.end,
+          partial: range != null,
+        );
+        return;
+      }
+
       final bytes = entry.bytes;
       if (bytes != null) {
         _setDlnaHeaders(response, entry);
@@ -263,7 +300,16 @@ class DlnaProxyRepository {
         final parsed = _parseRange(range, cache.total);
         // serve from the buffer unless the TV seeks far beyond what's been downloaded
         if (parsed != null && parsed.start <= cache.written + _maxWaitAhead) {
-          await _serveFromCache(request, entry, cache, parsed.start, parsed.end, partial: range != null);
+          await _serveFile(
+            request,
+            entry,
+            cache.file,
+            cache.total,
+            cache.waitFor,
+            parsed.start,
+            parsed.end,
+            partial: range != null,
+          );
           return;
         }
       }
@@ -357,10 +403,13 @@ class DlnaProxyRepository {
     return (start: start, end: end);
   }
 
-  Future<void> _serveFromCache(
+  /// Serves bytes [start]..[end] of [file]; [waitFor] returns how much of it is available
+  Future<void> _serveFile(
     HttpRequest request,
     _ProxyEntry entry,
-    _VideoCache cache,
+    File file,
+    int total,
+    Future<int> Function(int position) waitFor,
     int start,
     int end, {
     required bool partial,
@@ -370,7 +419,7 @@ class DlnaProxyRepository {
     response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
     response.statusCode = partial ? HttpStatus.partialContent : HttpStatus.ok;
     if (partial) {
-      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/${cache.total}');
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$total');
     }
     response.contentLength = end - start + 1;
     if (request.method == 'HEAD') {
@@ -378,11 +427,11 @@ class DlnaProxyRepository {
       return;
     }
 
-    final reader = await cache.file.open();
+    final reader = await file.open();
     try {
       var position = start;
       while (position <= end) {
-        final available = await cache.waitFor(position);
+        final available = await waitFor(position);
         final length = min(min(available, end + 1) - position, _chunkSize);
         await reader.setPosition(position);
         final chunk = await reader.read(length);
