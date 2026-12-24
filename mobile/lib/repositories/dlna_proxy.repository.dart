@@ -6,21 +6,29 @@ import 'dart:typed_data';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:logging/logging.dart';
+import 'package:path_provider/path_provider.dart';
 
 final dlnaProxyRepositoryProvider = Provider((ref) {
-  final proxy = DlnaProxyRepository(() => SettingsRepository.instance.appConfig.network.customHeaders);
+  final proxy = DlnaProxyRepository(
+    () => SettingsRepository.instance.appConfig.network.customHeaders,
+    cacheDirectory: getTemporaryDirectory,
+  );
   ref.onDispose(() => unawaited(proxy.stop()));
   return proxy;
 });
 
 class _ProxyEntry {
   final Uri? upstream;
+  _VideoCache? cache;
+
+  /// Completes once it's known whether [cache] will be used, so the first request waits for it
+  Future<void>? cacheReady;
   final Uint8List? bytes;
   final String mimeType;
   final String dlnaFeatures;
   final bool isVideo;
 
-  const _ProxyEntry(this.upstream, this.mimeType, this.dlnaFeatures, this.isVideo, {this.bytes});
+  _ProxyEntry(this.upstream, this.mimeType, this.dlnaFeatures, this.isVideo, {this.bytes});
 }
 
 /// A tiny HTTP server on the phone that relays media from the Immich server to a DLNA TV.
@@ -46,7 +54,14 @@ class DlnaProxyRepository {
   final _entries = <String, _ProxyEntry>{};
   final _order = <String>[];
 
-  DlnaProxyRepository(this._extraHeaders);
+  /// Where videos are buffered ahead of playback
+  final Future<Directory> Function()? _cacheDirectory;
+
+  /// The video being read ahead: only one at a time, to bound disk and bandwidth use
+  _VideoCache? _activeCache;
+
+  DlnaProxyRepository(this._extraHeaders, {Future<Directory> Function()? cacheDirectory})
+    : _cacheDirectory = cacheDirectory;
 
   /// Makes [upstream] available to the renderer at [rendererHost] and returns the URL to give it
   Future<String> publish({
@@ -56,8 +71,56 @@ class DlnaProxyRepository {
     required bool isVideo,
     required String rendererHost,
   }) async {
-    return _register(_ProxyEntry(upstream, mimeType, dlnaFeatures, isVideo), rendererHost);
+    final entry = _ProxyEntry(upstream, mimeType, dlnaFeatures, isVideo);
+    final url = await _register(entry, rendererHost);
+    if (isVideo) {
+      final ready = Completer<void>();
+      entry.cacheReady = ready.future;
+      unawaited(_startReadAhead(entry, ready));
+    }
+    return url;
   }
+
+  /// Downloads the video to disk at full speed while the TV plays it, so that a slow or
+  /// uneven connection to the server (e.g. Tailscale from another network) doesn't stall playback.
+  Future<void> _startReadAhead(_ProxyEntry entry, Completer<void> ready) async {
+    final directoryFactory = _cacheDirectory;
+    if (directoryFactory == null) {
+      ready.complete();
+      return;
+    }
+    final previous = _activeCache;
+    _activeCache = null;
+    await previous?.dispose();
+    try {
+      final directory = await directoryFactory();
+      final token = List.generate(8, (_) => _random.nextInt(16).toRadixString(16)).join();
+      final file = File('${directory.path}/dlna_cast_$token.tmp');
+      final response = await _open('GET', entry.upstream!).timeout(const Duration(seconds: 30));
+      final total = response.contentLength;
+      if (response.statusCode != HttpStatus.ok ||
+          total <= 0 ||
+          total > _maxCacheBytes ||
+          !_entries.containsValue(entry)) {
+        _log.info('Not buffering video (status ${response.statusCode}, length $total)');
+        await response.drain<void>().catchError((_) {});
+        return;
+      }
+      final cache = _VideoCache(file, total, _log);
+      entry.cache = cache;
+      _activeCache = cache;
+      ready.complete();
+      await cache.fill(response);
+    } catch (error, stackTrace) {
+      _log.warning('Video read-ahead failed, streaming directly', error, stackTrace);
+    } finally {
+      if (!ready.isCompleted) {
+        ready.complete();
+      }
+    }
+  }
+
+  static const _maxCacheBytes = 8 * 1024 * 1024 * 1024;
 
   /// Serves [bytes] (e.g. a zoomed crop rendered on the phone) to the renderer at [rendererHost]
   Future<String> publishBytes({
@@ -94,7 +157,13 @@ class DlnaProxyRepository {
     _order.add(token);
     // keep a few entries around: TVs re-request media while it's on screen
     while (_order.length > 4) {
-      _entries.remove(_order.removeAt(0));
+      final cache = _entries.remove(_order.removeAt(0))?.cache;
+      if (cache != null) {
+        if (identical(cache, _activeCache)) {
+          _activeCache = null;
+        }
+        unawaited(cache.dispose());
+      }
     }
 
     final extension = _extensionFor(entry.mimeType);
@@ -141,6 +210,9 @@ class DlnaProxyRepository {
     _server = null;
     _entries.clear();
     _order.clear();
+    final cache = _activeCache;
+    _activeCache = null;
+    await cache?.dispose();
     try {
       await server?.close(force: true);
     } catch (error) {
@@ -184,6 +256,17 @@ class DlnaProxyRepository {
 
       final range = request.headers.value(HttpHeaders.rangeHeader);
       _log.fine('${request.method} from ${request.connectionInfo?.remoteAddress.address} range=$range');
+
+      await entry.cacheReady?.timeout(const Duration(seconds: 15), onTimeout: () {});
+      final cache = entry.cache;
+      if (entry.isVideo && cache != null && cache.usable) {
+        final parsed = _parseRange(range, cache.total);
+        // serve from the buffer unless the TV seeks far beyond what's been downloaded
+        if (parsed != null && parsed.start <= cache.written + _maxWaitAhead) {
+          await _serveFromCache(request, entry, cache, parsed.start, parsed.end, partial: range != null);
+          return;
+        }
+      }
 
       final upstream = await _open(
         entry.isVideo ? request.method : 'GET',
@@ -244,6 +327,79 @@ class DlnaProxyRepository {
     }
   }
 
+  static const _maxWaitAhead = 4 * 1024 * 1024;
+  static const _chunkSize = 512 * 1024;
+
+  /// Parses a single `bytes=start-end` range (end inclusive); null means unsatisfiable
+  static ({int start, int end})? _parseRange(String? header, int total) {
+    if (header == null) {
+      return (start: 0, end: total - 1);
+    }
+    final match = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(header.trim());
+    if (match == null) {
+      return null;
+    }
+    final startText = match.group(1)!;
+    final endText = match.group(2)!;
+    if (startText.isEmpty) {
+      // suffix range: the last N bytes
+      final length = int.tryParse(endText);
+      if (length == null || length <= 0) {
+        return null;
+      }
+      return (start: max(0, total - length), end: total - 1);
+    }
+    final start = int.parse(startText);
+    final end = endText.isEmpty ? total - 1 : min(int.parse(endText), total - 1);
+    if (start >= total || end < start) {
+      return null;
+    }
+    return (start: start, end: end);
+  }
+
+  Future<void> _serveFromCache(
+    HttpRequest request,
+    _ProxyEntry entry,
+    _VideoCache cache,
+    int start,
+    int end, {
+    required bool partial,
+  }) async {
+    final response = request.response;
+    _setDlnaHeaders(response, entry);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    response.statusCode = partial ? HttpStatus.partialContent : HttpStatus.ok;
+    if (partial) {
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/${cache.total}');
+    }
+    response.contentLength = end - start + 1;
+    if (request.method == 'HEAD') {
+      await response.close();
+      return;
+    }
+
+    final reader = await cache.file.open();
+    try {
+      var position = start;
+      while (position <= end) {
+        final available = await cache.waitFor(position);
+        final length = min(min(available, end + 1) - position, _chunkSize);
+        await reader.setPosition(position);
+        final chunk = await reader.read(length);
+        if (chunk.isEmpty) {
+          throw const FileSystemException('Video buffer ended early');
+        }
+        response.add(chunk);
+        // wait for the TV to take the data, so a paused TV doesn't fill the phone's memory
+        await response.flush();
+        position += chunk.length;
+      }
+      await response.close();
+    } finally {
+      await reader.close();
+    }
+  }
+
   /// Picks the phone's address on the same network as the TV, skipping VPN tunnels
   Future<InternetAddress?> _localAddressFor(String rendererHost) async {
     final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4, includeLoopback: false);
@@ -300,4 +456,120 @@ class DlnaProxyRepository {
     'video/x-matroska' => '.mkv',
     _ => '',
   };
+}
+
+/// A video being downloaded to a temporary file while it is served to the TV
+class _VideoCache {
+  final File file;
+  final int total;
+  final Logger _log;
+
+  int written = 0;
+  bool _failed = false;
+  bool _disposed = false;
+  StreamSubscription<List<int>>? _subscription;
+  Completer<void> _progress = Completer<void>();
+
+  _VideoCache(this.file, this.total, this._log);
+
+  bool get usable => !_failed && !_disposed;
+
+  /// Writes [source] to [file] in order, pausing the download while each block is written
+  Future<void> fill(Stream<List<int>> source) async {
+    final writer = await file.open(mode: FileMode.write);
+    final done = Completer<void>();
+    final pending = BytesBuilder(copy: false);
+    var writing = Future<void>.value();
+
+    Future<void> flushPending() async {
+      if (pending.isEmpty || _disposed) {
+        pending.clear();
+        return;
+      }
+      final block = pending.takeBytes();
+      await writer.writeFrom(block);
+      written += block.length;
+      _notify();
+    }
+
+    void fail(Object error, StackTrace stackTrace) {
+      if (!done.isCompleted) {
+        done.completeError(error, stackTrace);
+      }
+    }
+
+    _subscription = source.listen(
+      (chunk) {
+        pending.add(chunk);
+        if (pending.length >= 1024 * 1024) {
+          _subscription?.pause();
+          writing = writing.then((_) => flushPending()).whenComplete(() => _subscription?.resume());
+          writing.catchError(fail);
+        }
+      },
+      onError: fail,
+      onDone: () {
+        writing = writing.then((_) => flushPending());
+        writing.then((_) {
+          if (!done.isCompleted) {
+            done.complete();
+          }
+        }, onError: fail);
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      await done.future;
+      if (written < total && !_disposed) {
+        throw HttpException('Video download ended at $written of $total bytes');
+      }
+      if (!_disposed) {
+        _log.info('Video buffered: $total bytes');
+      }
+    } catch (error) {
+      if (!_disposed) {
+        _failed = true;
+        _log.warning('Video buffering stopped', error);
+      }
+    } finally {
+      await _subscription?.cancel().catchError((_) {});
+      await writing.catchError((_) {});
+      await writer.close().catchError((_) => writer);
+      _notify();
+    }
+  }
+
+  void _notify() {
+    final progress = _progress;
+    _progress = Completer<void>();
+    progress.complete();
+  }
+
+  /// Waits until data past [position] is on disk and returns how many bytes are available
+  Future<int> waitFor(int position) async {
+    while (written <= position) {
+      if (_failed || _disposed) {
+        throw const FileSystemException('Video buffer unavailable');
+      }
+      await _progress.future.timeout(const Duration(seconds: 60));
+    }
+    return written;
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    _notify();
+    await _subscription?.cancel().catchError((_) {});
+    try {
+      // give readers a moment to close their handles before deleting
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
 }
