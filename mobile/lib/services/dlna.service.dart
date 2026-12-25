@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show Rect;
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
@@ -20,6 +21,7 @@ import 'package:immich_mobile/utils/image_url_builder.dart';
 import 'package:logging/logging.dart';
 // ignore: import_rule_openapi, we are only using the AssetMediaSize enum
 import 'package:openapi/api.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 final dlnaServiceProvider = Provider(
   (ref) => DlnaService(
@@ -38,6 +40,8 @@ final dlnaServiceProvider = Provider(
 /// photo or video is still stored on the phone, the local file is served and the server
 /// isn't used at all.
 class DlnaService {
+  static const _keepAliveChannel = MethodChannel('immich/cast_keep_alive');
+
   final DlnaRepository _dlnaRepository;
   final DlnaProxyRepository _dlnaProxyRepository;
   final SessionsAPIRepository _sessionsApiService;
@@ -116,6 +120,17 @@ class DlnaService {
     _device = device;
     onCastState?.call(CastState.idle);
     onConnectionState?.call(true);
+    _keepAwake(true);
+  }
+
+  /// The TV downloads the media from this phone, so the phone must not sleep or throttle Wi-Fi
+  void _keepAwake(bool enable) {
+    unawaited(
+      _keepAliveChannel
+          .invokeMethod<void>(enable ? 'acquire' : 'release')
+          .catchError((Object error) => _log.fine('Cast keep-alive unavailable', error)),
+    );
+    unawaited(enable ? WakelockPlus.enable() : WakelockPlus.disable());
   }
 
   Future<void> disconnect() async {
@@ -127,6 +142,7 @@ class DlnaService {
     _sourceCache = null;
     onReceiverName?.call("");
     onConnectionState?.call(false);
+    _keepAwake(false);
 
     if (device != null) {
       try {
@@ -166,7 +182,8 @@ class DlnaService {
     _stopPolling();
     onCastState?.call(CastState.buffering);
     onCurrentTime?.call(Duration.zero);
-    onDuration?.call(Duration.zero);
+    // the TV reports the duration only once it starts playing, use the known one to enable seeking right away
+    onDuration?.call(asset.isVideo ? asset.duration : Duration.zero);
 
     try {
       final dlnaFeatures = asset.isVideo ? _videoFeatures : _imageFeatures;
@@ -191,6 +208,8 @@ class DlnaService {
       }
 
       await _dlnaRepository.sendAction(device, 'Play', {'Speed': '1'});
+      // the phone's video player releases the screen wakelock when it hands over to the TV
+      _keepAwake(true);
       _startPolling();
     } catch (error, stackTrace) {
       _log.warning('Failed to cast asset ${asset.id} via DLNA', error, stackTrace);
@@ -432,6 +451,8 @@ class DlnaService {
     _pollingTimer = null;
   }
 
+  CastState? _lastPolledState;
+
   Future<void> _poll() async {
     final device = _device;
     if (device == null) {
@@ -451,6 +472,10 @@ class DlnaService {
         'TRANSITIONING' => CastState.buffering,
         _ => CastState.idle,
       };
+      if (castState == CastState.playing && _lastPolledState != CastState.playing) {
+        _keepAwake(true);
+      }
+      _lastPolledState = castState;
       onCastState?.call(castState);
 
       if (_isVideo) {
@@ -495,6 +520,7 @@ class DlnaService {
   }
 
   void seekTo(Duration position) {
+    onCurrentTime?.call(position);
     unawaited(_send('Seek', {'Unit': 'REL_TIME', 'Target': _formatTime(position)}));
   }
 

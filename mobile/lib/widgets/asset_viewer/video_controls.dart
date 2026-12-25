@@ -25,6 +25,9 @@ class VideoControls extends ConsumerStatefulWidget {
 class _VideoControlsState extends ConsumerState<VideoControls> {
   late final RestartableTimer _hideTimer;
 
+  // While casting, the TV reports its position every second: keep the thumb where the finger is
+  double? _castDragValue;
+
   AutoDisposeStateNotifierProvider<VideoPlayerNotifier, VideoPlayerState> get _provider =>
       videoPlayerProvider(widget.videoPlayerName);
 
@@ -50,6 +53,10 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
 
   void _onHideTimer() {
     if (!mounted) {
+      return;
+    }
+    // the phone works as the TV's remote while casting, so keep the controls on screen
+    if (ref.read(castProvider).isCasting) {
       return;
     }
     if (ref.read(_provider).status == VideoPlaybackStatus.playing) {
@@ -98,6 +105,11 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
       }
     });
     ref.listen(_provider.select((v) => v.status), (_, _) => _hideTimer.reset());
+    ref.listen(castProvider.select((c) => c.isCasting), (_, casting) {
+      if (casting) {
+        ref.read(assetViewerProvider.notifier).setControls(true);
+      }
+    });
 
     final notifier = ref.watch(_provider.notifier);
     final isLoaded = duration != Duration.zero;
@@ -138,16 +150,29 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
             ],
           ),
           Slider(
-            value: min(position.inMicroseconds.toDouble(), duration.inMicroseconds.toDouble()),
+            value: min(
+              (isCasting ? _castDragValue : null) ?? position.inMicroseconds.toDouble(),
+              duration.inMicroseconds.toDouble(),
+            ),
             min: 0,
             max: max(duration.inMicroseconds.toDouble(), 1),
             thumbColor: Colors.white,
             activeColor: Colors.white,
             inactiveColor: whiteOpacity75,
             padding: EdgeInsets.zero,
-            onChangeStart: (_) => notifier.hold(),
-            onChangeEnd: (_) => notifier.release(),
-            onChanged: isLoaded ? (value) => _onSeek(isCasting, value) : null,
+            onChangeStart: (value) => isCasting ? setState(() => _castDragValue = value) : notifier.hold(),
+            onChangeEnd: (value) {
+              if (isCasting) {
+                // seek once on release: each seek makes the TV buffer again
+                setState(() => _castDragValue = null);
+                _onSeek(isCasting, value);
+              } else {
+                notifier.release();
+              }
+            },
+            onChanged: isLoaded
+                ? (value) => isCasting ? setState(() => _castDragValue = value) : _onSeek(isCasting, value)
+                : null,
           ),
         ],
       ),
