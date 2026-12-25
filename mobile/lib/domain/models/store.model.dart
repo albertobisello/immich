@@ -22,6 +22,8 @@ enum StoreKey<T> {
 
   // Comma separated addresses of DLNA TVs added by hand in the cast dialog
   castManualDevices<String>._(1014),
+  // Comma separated description URLs and addresses of DLNA TVs connected before
+  castKnownDevices<String>._(1015),
 
   // Legacy keys that have been migrated to the new metadata store
   legacyBackupRequireCharging<bool>._(7),
