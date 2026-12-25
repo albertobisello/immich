@@ -87,14 +87,35 @@ class DlnaService {
         .invokeMethod<void>('multicastAcquire')
         .catchError((Object error) => _log.fine('Multicast lock unavailable', error));
     try {
-      final devices = await _dlnaRepository.listDestinations(extraHosts: [...manualHosts, ..._knownTvs]);
-      return devices.map(_toDestination).toList(growable: false);
+      final results = await Future.wait([
+        _dlnaRepository.listDestinations(extraHosts: [...manualHosts, ..._knownTvs]),
+        _nativeSearch().then(_dlnaRepository.devicesAt),
+      ]);
+      final byUdn = <String, DlnaDevice>{};
+      for (final device in results.expand((devices) => devices)) {
+        byUdn.putIfAbsent(device.udn, () => device);
+      }
+      return byUdn.values.map(_toDestination).toList(growable: false);
     } finally {
       unawaited(
         _keepAliveChannel
             .invokeMethod<void>('multicastRelease')
             .catchError((Object error) => _log.fine('Multicast lock unavailable', error)),
       );
+    }
+  }
+
+  /// Android search bound to the Wi-Fi network, which also works with a VPN (e.g. Tailscale) on
+  Future<List<String>> _nativeSearch() async {
+    try {
+      final locations = await _keepAliveChannel.invokeListMethod<String>('ssdpSearch', {
+        'timeoutMs': 3000,
+        'targets': const ['urn:schemas-upnp-org:device:MediaRenderer:1', 'urn:schemas-upnp-org:service:AVTransport:1'],
+      });
+      return locations ?? const [];
+    } catch (error) {
+      _log.fine('Native SSDP search unavailable', error);
+      return const [];
     }
   }
 
@@ -237,10 +258,18 @@ class DlnaService {
         return;
       }
 
-      await _dlnaRepository.sendAction(device, 'Play', {'Speed': '1'});
+      // poll even if Play fails: LG TVs start on their own after SetAVTransportURI and then
+      // refuse Play while still loading (error 701), which used to leave the phone's controls frozen
+      _position = Duration.zero;
+      _lastReportedPosition = null;
+      _startPolling();
       // the phone's video player releases the screen wakelock when it hands over to the TV
       _keepAwake(true);
-      _startPolling();
+      try {
+        await _dlnaRepository.sendAction(device, 'Play', {'Speed': '1'});
+      } on DlnaSoapException catch (error) {
+        _log.info('DLNA Play refused, the TV may already be starting', error);
+      }
     } catch (error, stackTrace) {
       _log.warning('Failed to cast asset ${asset.id} via DLNA', error, stackTrace);
       if (generation == _loadGeneration) {
@@ -482,6 +511,8 @@ class DlnaService {
   }
 
   CastState? _lastPolledState;
+  Duration _position = Duration.zero;
+  Duration? _lastReportedPosition;
 
   Future<void> _poll() async {
     final device = _device;
@@ -495,35 +526,50 @@ class DlnaService {
     _polling = true;
 
     try {
-      final transport = await _dlnaRepository.sendAction(device, 'GetTransportInfo');
-      final castState = switch (transport['CurrentTransportState']) {
-        'PLAYING' => CastState.playing,
-        'PAUSED_PLAYBACK' || 'PAUSED_RECORDING' => CastState.paused,
-        'TRANSITIONING' => CastState.buffering,
-        _ => CastState.idle,
-      };
-      if (castState == CastState.playing && _lastPolledState != CastState.playing) {
-        _keepAwake(true);
+      CastState? castState;
+      try {
+        final transport = await _dlnaRepository.sendAction(device, 'GetTransportInfo');
+        castState = switch (transport['CurrentTransportState']) {
+          'PLAYING' => CastState.playing,
+          'PAUSED_PLAYBACK' || 'PAUSED_RECORDING' => CastState.paused,
+          'TRANSITIONING' => CastState.buffering,
+          _ => CastState.idle,
+        };
+        if (castState == CastState.playing && _lastPolledState != CastState.playing) {
+          _keepAwake(true);
+        }
+        _lastPolledState = castState;
+        onCastState?.call(castState);
+      } catch (error) {
+        _log.fine('DLNA transport polling failed', error);
       }
-      _lastPolledState = castState;
-      onCastState?.call(castState);
 
       if (_isVideo) {
-        final position = await _dlnaRepository.sendAction(device, 'GetPositionInfo');
-        final duration = _parseTime(position['TrackDuration']);
-        final relTime = _parseTime(position['RelTime']);
-        if (duration != null && duration > Duration.zero) {
-          onDuration?.call(duration);
+        Duration? relTime;
+        try {
+          final position = await _dlnaRepository.sendAction(device, 'GetPositionInfo');
+          final duration = _parseTime(position['TrackDuration']);
+          relTime = _parseTime(position['RelTime']);
+          if (duration != null && duration > Duration.zero) {
+            onDuration?.call(duration);
+          }
+        } catch (error) {
+          _log.fine('DLNA position polling failed', error);
         }
+        final reported = relTime;
+        if (castState == CastState.playing && (reported == null || reported == _lastReportedPosition)) {
+          // the TV doesn't report a (moving) position: move the bar along with the clock
+          relTime = _position + const Duration(seconds: 1);
+        }
+        _lastReportedPosition = reported;
         if (relTime != null) {
+          _position = relTime;
           onCurrentTime?.call(relTime);
         }
-      } else if (castState != CastState.buffering) {
+      } else if (castState != null && castState != CastState.buffering) {
         // photos don't change state once displayed
         _stopPolling();
       }
-    } catch (error) {
-      _log.fine('DLNA status polling failed', error);
     } finally {
       _polling = false;
     }
@@ -542,7 +588,8 @@ class DlnaService {
   }
 
   void play() {
-    unawaited(_send('Play', {'Speed': '1'}).then((_) => _startPolling()));
+    _startPolling();
+    unawaited(_send('Play', {'Speed': '1'}));
   }
 
   void pause() {
@@ -550,6 +597,7 @@ class DlnaService {
   }
 
   void seekTo(Duration position) {
+    _position = position;
     onCurrentTime?.call(position);
     unawaited(_send('Seek', {'Unit': 'REL_TIME', 'Target': _formatTime(position)}));
   }
