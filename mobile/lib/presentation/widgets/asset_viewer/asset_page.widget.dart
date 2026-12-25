@@ -525,7 +525,6 @@ class _AssetPageState extends ConsumerState<AssetPage> {
                   ),
                 if (isCasting &&
                     isCurrent &&
-                    displayAsset is RemoteAsset &&
                     displayAsset.isImage &&
                     !isPlayingMotionVideo &&
                     ref.read(castProvider.notifier).mirrorsZoom)

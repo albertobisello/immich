@@ -74,10 +74,19 @@ class CastNotifier extends StateNotifier<CastManagerState> {
     state = state.copyWith(castState: castState);
   }
 
-  void loadMedia(RemoteAsset asset, bool reload) {
+  /// Whether [asset] can be cast to the current receiver: Google Cast needs it on the server,
+  /// DLNA TVs can also be served the copy stored on the phone
+  bool canCast(BaseAsset asset) => switch (_activeType) {
+    CastDestinationType.googleCast => asset is RemoteAsset,
+    CastDestinationType.dlna => asset.remoteId != null || asset.localId != null,
+  };
+
+  void loadMedia(BaseAsset asset, bool reload) {
     switch (_activeType) {
       case CastDestinationType.googleCast:
-        unawaited(_gCastService.loadMedia(asset, reload));
+        if (asset is RemoteAsset) {
+          unawaited(_gCastService.loadMedia(asset, reload));
+        }
       case CastDestinationType.dlna:
         unawaited(_dlnaService.loadMedia(asset, reload));
     }

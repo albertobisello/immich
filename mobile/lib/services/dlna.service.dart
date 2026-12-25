@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show Rect;
 
@@ -6,8 +7,10 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
+import 'package:immich_mobile/infrastructure/repositories/storage.repository.dart';
 import 'package:immich_mobile/models/cast/cast_manager_state.dart';
 import 'package:immich_mobile/models/sessions/session_create_response.model.dart';
+import 'package:immich_mobile/providers/infrastructure/storage.provider.dart';
 import 'package:immich_mobile/repositories/asset_api.repository.dart';
 import 'package:immich_mobile/repositories/dlna.repository.dart';
 import 'package:immich_mobile/repositories/dlna_proxy.repository.dart';
@@ -24,18 +27,22 @@ final dlnaServiceProvider = Provider(
     ref.watch(dlnaProxyRepositoryProvider),
     ref.watch(sessionsAPIRepositoryProvider),
     ref.watch(assetApiRepositoryProvider),
+    ref.watch(storageRepositoryProvider),
   ),
 );
 
 /// Casts photos and videos to UPnP/DLNA media renderers, such as LG webOS TVs.
 ///
 /// The TV downloads the media from a small relay on the phone ([DlnaProxyRepository]),
-/// so it works even when the server is only reachable through the phone's VPN.
+/// so it works even when the server is only reachable through the phone's VPN. When the
+/// photo or video is still stored on the phone, the local file is served and the server
+/// isn't used at all.
 class DlnaService {
   final DlnaRepository _dlnaRepository;
   final DlnaProxyRepository _dlnaProxyRepository;
   final SessionsAPIRepository _sessionsApiService;
   final AssetApiRepository _assetApiRepository;
+  final StorageRepository _storageRepository;
 
   final _log = Logger('DlnaService');
 
@@ -48,9 +55,9 @@ class DlnaService {
   int _loadGeneration = 0;
 
   // Zoom mirroring for photos
-  RemoteAsset? _currentAsset;
+  BaseAsset? _currentAsset;
   ({String url, String metadata})? _fullImage;
-  String? _sourceUrl;
+  Future<Uint8List> Function()? _sourceLoader;
   ({String assetId, Uint8List bytes})? _sourceCache;
   int _cropGeneration = 0;
   bool _showingCrop = false;
@@ -61,7 +68,13 @@ class DlnaService {
   void Function(String)? onReceiverName;
   void Function(CastState)? onCastState;
 
-  DlnaService(this._dlnaRepository, this._dlnaProxyRepository, this._sessionsApiService, this._assetApiRepository);
+  DlnaService(
+    this._dlnaRepository,
+    this._dlnaProxyRepository,
+    this._sessionsApiService,
+    this._assetApiRepository,
+    this._storageRepository,
+  );
 
   bool get isConnected => _device != null;
 
@@ -134,7 +147,7 @@ class DlnaService {
     return bufferedExpiration.isAfter(DateTime.now());
   }
 
-  Future<void> loadMedia(RemoteAsset asset, bool reload) async {
+  Future<void> loadMedia(BaseAsset asset, bool reload) async {
     final device = _device;
     if (device == null) {
       return;
@@ -147,7 +160,7 @@ class DlnaService {
     currentAssetId = asset.id;
     _currentAsset = asset;
     _fullImage = null;
-    _sourceUrl = null;
+    _sourceLoader = null;
     _showingCrop = false;
     _isVideo = asset.isVideo;
     _stopPolling();
@@ -156,33 +169,19 @@ class DlnaService {
     onDuration?.call(Duration.zero);
 
     try {
-      if (!_isSessionValid()) {
-        // TVs don't refresh tokens, so make it last for a long movie
-        _sessionKey = await _sessionsApiService.createSession(
-          "Cast",
-          "DLNA",
-          duration: const Duration(hours: 3).inSeconds,
-        );
-      }
-
-      final media = await _resolveMedia(asset);
+      final dlnaFeatures = asset.isVideo ? _videoFeatures : _imageFeatures;
+      final published =
+          await _publishLocal(asset, device, dlnaFeatures) ?? await _publishRemote(asset, device, dlnaFeatures);
       if (generation != _loadGeneration || _device != device) {
         return;
       }
 
-      final dlnaFeatures = asset.isVideo ? _videoFeatures : _imageFeatures;
-      final url = await _dlnaProxyRepository.publish(
-        upstream: Uri.parse(media.url),
-        mimeType: media.mimeType,
-        dlnaFeatures: dlnaFeatures,
-        isVideo: asset.isVideo,
-        rendererHost: device.location.host,
-      );
-      _log.info('Casting ${asset.id} (${media.mimeType}) to ${device.name} via $url');
-      final metadata = _buildDidlMetadata(asset, url, media.mimeType, dlnaFeatures);
+      final url = published.url;
+      _log.info('Casting ${asset.id} (${published.mimeType}, ${published.source}) to ${device.name} via $url');
+      final metadata = _buildDidlMetadata(asset, url, published.mimeType, dlnaFeatures);
       if (!asset.isVideo) {
         _fullImage = (url: url, metadata: metadata);
-        _sourceUrl = media.url;
+        _sourceLoader = published.loadSource;
       }
 
       await _setUri(device, url, metadata);
@@ -200,6 +199,98 @@ class DlnaService {
         onCastState?.call(CastState.idle);
       }
     }
+  }
+
+  /// Serves the copy stored on the phone, if there is one the TV can show
+  Future<_Published?> _publishLocal(BaseAsset asset, DlnaDevice device, String dlnaFeatures) async {
+    final localId = asset.localId;
+    if (localId == null) {
+      return null;
+    }
+    final File? file;
+    try {
+      file = await _storageRepository.getFileForAsset(localId);
+    } catch (error) {
+      _log.fine('Local file for ${asset.id} unavailable', error);
+      return null;
+    }
+    if (file == null) {
+      return null;
+    }
+
+    final mimeType = _mimeTypeFor(file.path, asset.isVideo);
+    final host = device.location.host;
+    if (asset.isVideo || _tvImageTypes.contains(mimeType)) {
+      final url = await _dlnaProxyRepository.publishFile(
+        file: file,
+        mimeType: mimeType,
+        dlnaFeatures: dlnaFeatures,
+        isVideo: asset.isVideo,
+        rendererHost: host,
+      );
+      return _Published(url, mimeType, 'phone', file.readAsBytes);
+    }
+
+    // a format the TV can't show (HEIC, WebP, DNG...): use the server's JPEG if there is one,
+    // otherwise convert it on the phone
+    if (asset.remoteId != null) {
+      return null;
+    }
+    final source = await file.readAsBytes();
+    final jpeg = await renderCastCrop(source, const Rect.fromLTRB(0, 0, 1, 1));
+    final url = await _dlnaProxyRepository.publishBytes(
+      bytes: jpeg,
+      mimeType: 'image/jpeg',
+      dlnaFeatures: dlnaFeatures,
+      rendererHost: host,
+    );
+    return _Published(url, 'image/jpeg', 'phone, converted from $mimeType', () async => source);
+  }
+
+  /// Relays the media from the Immich server
+  Future<_Published> _publishRemote(BaseAsset asset, DlnaDevice device, String dlnaFeatures) async {
+    final remoteId = asset.remoteId;
+    if (remoteId == null) {
+      throw StateError('Asset ${asset.id} is neither on the phone nor on the server');
+    }
+    if (!_isSessionValid()) {
+      // TVs don't refresh tokens, so make it last for a long movie
+      _sessionKey = await _sessionsApiService.createSession(
+        "Cast",
+        "DLNA",
+        duration: const Duration(hours: 3).inSeconds,
+      );
+    }
+
+    final media = await _resolveMedia(remoteId, asset.isVideo);
+    final url = await _dlnaProxyRepository.publish(
+      upstream: Uri.parse(media.url),
+      mimeType: media.mimeType,
+      dlnaFeatures: dlnaFeatures,
+      isVideo: asset.isVideo,
+      rendererHost: device.location.host,
+    );
+    return _Published(url, media.mimeType, 'server', () => _dlnaProxyRepository.fetchBytes(Uri.parse(media.url)));
+  }
+
+  static String _mimeTypeFor(String path, bool isVideo) {
+    final dot = path.lastIndexOf('.');
+    final extension = dot < 0 ? '' : path.substring(dot + 1).toLowerCase();
+    return switch (extension) {
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'png' => 'image/png',
+      'heic' || 'heif' => 'image/heic',
+      'webp' => 'image/webp',
+      'gif' => 'image/gif',
+      'avif' => 'image/avif',
+      'dng' => 'image/x-adobe-dng',
+      'mp4' || 'm4v' => 'video/mp4',
+      'mov' => 'video/quicktime',
+      '3gp' => 'video/3gpp',
+      'webm' => 'video/webm',
+      'mkv' => 'video/x-matroska',
+      _ => isVideo ? 'video/mp4' : 'application/octet-stream',
+    };
   }
 
   Future<void> _setUri(DlnaDevice device, String url, String metadata) async {
@@ -224,8 +315,8 @@ class DlnaService {
     final device = _device;
     final asset = _currentAsset;
     final fullImage = _fullImage;
-    final sourceUrl = _sourceUrl;
-    if (device == null || asset == null || asset.id != assetId || fullImage == null || sourceUrl == null) {
+    final sourceLoader = _sourceLoader;
+    if (device == null || asset == null || asset.id != assetId || fullImage == null || sourceLoader == null) {
       return;
     }
 
@@ -250,7 +341,7 @@ class DlnaService {
       if (cached != null && cached.assetId == asset.id) {
         source = cached.bytes;
       } else {
-        source = await _dlnaProxyRepository.fetchBytes(Uri.parse(sourceUrl));
+        source = await sourceLoader();
         _sourceCache = (assetId: asset.id, bytes: source);
       }
       if (stale()) {
@@ -289,29 +380,29 @@ class DlnaService {
   ///
   /// For photos the full size endpoint redirects to the original when the browser can display it,
   /// which may be a format the TV doesn't support (WebP, AVIF, GIF...): fall back to the JPEG preview.
-  Future<({String url, String mimeType})> _resolveMedia(RemoteAsset asset) async {
-    if (asset.isVideo) {
-      final url = _authenticated(getPlaybackUrlForRemoteId(asset.id));
+  Future<({String url, String mimeType})> _resolveMedia(String remoteId, bool isVideo) async {
+    if (isVideo) {
+      final url = _authenticated(getPlaybackUrlForRemoteId(remoteId));
       final probed = await _dlnaProxyRepository.probeContentType(Uri.parse(url));
       final mimeType = probed != null && probed.startsWith('video/')
           ? probed
-          : await _assetApiRepository.getAssetMIMEType(asset.id) ?? 'video/mp4';
+          : await _assetApiRepository.getAssetMIMEType(remoteId) ?? 'video/mp4';
       return (url: url, mimeType: mimeType);
     }
 
-    final fullsize = _authenticated(getThumbnailUrlForRemoteId(asset.id, type: AssetMediaSize.fullsize));
+    final fullsize = _authenticated(getThumbnailUrlForRemoteId(remoteId, type: AssetMediaSize.fullsize));
     final fullsizeType = await _dlnaProxyRepository.probeContentType(Uri.parse(fullsize));
     if (fullsizeType != null && _tvImageTypes.contains(fullsizeType)) {
       return (url: fullsize, mimeType: fullsizeType);
     }
 
-    _log.info('Full size image of ${asset.id} is $fullsizeType, casting the preview instead');
-    final preview = _authenticated(getThumbnailUrlForRemoteId(asset.id, type: AssetMediaSize.preview));
+    _log.info('Full size image of $remoteId is $fullsizeType, casting the preview instead');
+    final preview = _authenticated(getThumbnailUrlForRemoteId(remoteId, type: AssetMediaSize.preview));
     final previewType = await _dlnaProxyRepository.probeContentType(Uri.parse(preview));
     return (url: preview, mimeType: previewType ?? 'image/jpeg');
   }
 
-  String _buildDidlMetadata(RemoteAsset asset, String url, String mimeType, String dlnaFeatures) {
+  String _buildDidlMetadata(BaseAsset asset, String url, String mimeType, String dlnaFeatures) {
     final upnpClass = asset.isVideo ? 'object.item.videoItem' : 'object.item.imageItem.photo';
     final duration = asset.isVideo && asset.duration > Duration.zero
         ? ' duration="${_formatTime(asset.duration)}.000"'
@@ -439,4 +530,14 @@ class DlnaService {
     }
     return Duration(hours: hours, minutes: minutes, milliseconds: (seconds * 1000).round());
   }
+}
+
+/// Media made available to the TV, and how to get its full-size bytes (for zoom)
+class _Published {
+  final String url;
+  final String mimeType;
+  final String source;
+  final Future<Uint8List> Function() loadSource;
+
+  const _Published(this.url, this.mimeType, this.source, this.loadSource);
 }
