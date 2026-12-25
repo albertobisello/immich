@@ -83,8 +83,37 @@ class DlnaService {
   bool get isConnected => _device != null;
 
   Future<List<(String, CastDestinationType, dynamic)>> getDevices() async {
-    final devices = await _dlnaRepository.listDestinations(extraHosts: manualHosts);
-    return devices.map(_toDestination).toList(growable: false);
+    await _keepAliveChannel
+        .invokeMethod<void>('multicastAcquire')
+        .catchError((Object error) => _log.fine('Multicast lock unavailable', error));
+    try {
+      final devices = await _dlnaRepository.listDestinations(extraHosts: [...manualHosts, ..._knownTvs]);
+      return devices.map(_toDestination).toList(growable: false);
+    } finally {
+      unawaited(
+        _keepAliveChannel
+            .invokeMethod<void>('multicastRelease')
+            .catchError((Object error) => _log.fine('Multicast lock unavailable', error)),
+      );
+    }
+  }
+
+  /// TVs used before: their description URL is fetched directly and their address gets a direct
+  /// search, so they show up even when the network drops the multicast discovery packets
+  List<String> get _knownTvs =>
+      (Store.tryGet(StoreKey.castKnownDevices) ?? '').split(',').where((h) => h.isNotEmpty).toList();
+
+  Future<void> _rememberTv(DlnaDevice device) async {
+    final location = device.location.toString();
+    final host = device.location.host;
+    final known = _knownTvs.where((entry) => entry != location && entry != host && !entry.contains('//$host:'));
+    // newest first, a few TVs at most so stale entries don't slow down the search
+    final updated = [location, host, ...known].take(6);
+    try {
+      await Store.put(StoreKey.castKnownDevices, updated.join(','));
+    } catch (error) {
+      _log.fine('Failed to remember DLNA TV', error);
+    }
   }
 
   (String, CastDestinationType, dynamic) _toDestination(DlnaDevice device) =>
@@ -121,6 +150,7 @@ class DlnaService {
     onCastState?.call(CastState.idle);
     onConnectionState?.call(true);
     _keepAwake(true);
+    unawaited(_rememberTv(device));
   }
 
   /// The TV downloads the media from this phone, so the phone must not sleep or throttle Wi-Fi

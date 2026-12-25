@@ -24,6 +24,7 @@ class CastKeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
   private var channel: MethodChannel? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private var wakeLock: PowerManager.WakeLock? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
 
   override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     context = binding.applicationContext
@@ -32,6 +33,7 @@ class CastKeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     release()
+    setMulticast(false)
     channel?.setMethodCallHandler(null)
     channel = null
     context = null
@@ -45,6 +47,16 @@ class CastKeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
       }
       "release" -> {
         release()
+        result.success(null)
+      }
+      // Many phones drop multicast packets while the screen is idle unless an app holds this lock,
+      // which makes SSDP discovery of the TV hit or miss
+      "multicastAcquire" -> {
+        setMulticast(true)
+        result.success(null)
+      }
+      "multicastRelease" -> {
+        setMulticast(false)
         result.success(null)
       }
       else -> result.notImplemented()
@@ -77,6 +89,23 @@ class CastKeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
       }
     } catch (e: Exception) {
       Log.w(TAG, "Failed to keep Wi-Fi awake for casting", e)
+    }
+  }
+
+  private fun setMulticast(enable: Boolean) {
+    try {
+      if (enable && multicastLock == null) {
+        val wifi = context?.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        multicastLock = wifi.createMulticastLock("immich:cast-discovery").apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+      } else if (!enable) {
+        multicastLock?.takeIf { it.isHeld }?.release()
+        multicastLock = null
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to toggle the multicast lock", e)
     }
   }
 
