@@ -131,6 +131,12 @@ class DlnaRepository {
     return byUdn.values.toList(growable: false);
   }
 
+  /// Renderers described at [locations], found by another search (e.g. the native one on Android)
+  Future<List<DlnaDevice>> devicesAt(Iterable<String> locations) async {
+    final devices = await Future.wait(locations.toSet().map(_fetchDevice));
+    return devices.whereType<DlnaDevice>().toList(growable: false);
+  }
+
   /// IPv4 addresses of the local network interfaces, skipping VPN tunnels
   Future<List<InternetAddress>> _lanInterfaces() async {
     try {
