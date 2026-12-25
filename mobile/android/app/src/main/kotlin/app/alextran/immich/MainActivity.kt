@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.ext.SdkExtensions
 import app.alextran.immich.background.BackgroundEngineLock
+import app.alextran.immich.cast.CastKeepAlivePlugin
 import app.alextran.immich.background.BackgroundWorkerApiImpl
 import app.alextran.immich.background.BackgroundWorkerFgHostApi
 import app.alextran.immich.background.BackgroundWorkerLockApi
@@ -33,6 +34,7 @@ class MainActivity : FlutterFragmentActivity() {
     super.configureFlutterEngine(flutterEngine)
     registerPlugins(this, flutterEngine)
     flutterEngine.plugins.add(HdrImagePlugin())
+    flutterEngine.plugins.add(CastKeepAlivePlugin())
   }
 
   override fun onNewIntent(intent: Intent) {
